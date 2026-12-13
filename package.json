@@ -1,0 +1,21 @@
+{
+  "name": "tv-jk",
+  "version": "0.1.0",
+  "description": "JkAnime sin anuncios, con mando y a máxima resolución para Samsung TV (TizenBrew)",
+  "packageType": "mods",
+  "appName": "JkAnime TV",
+  "websiteURL": "https://jkanime.net/",
+  "main": "dist/inject.js",
+  "keys": [
+    "MediaPlayPause",
+    "MediaPlay",
+    "MediaPause",
+    "MediaStop",
+    "MediaFastForward",
+    "MediaRewind"
+  ],
+  "files": [
+    "dist"
+  ],
+  "license": "MIT"
+}
