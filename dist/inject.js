@@ -131,6 +131,46 @@ function pickSources(players, servers) {
   return out;
 }
 
+// Las pantallas de nuestra interfaz (van en el hash: no se recarga nada al moverse).
+function appRoute(hash) {
+  var parts = String(hash || '').replace(/^#\/?/, '').split('/');
+  if (parts[0] === 'buscar' && parts[1]) {
+    var query = parts[1];
+    try { query = decodeURIComponent(query); } catch (e) { /* se busca tal cual */ }
+    return { view: 'search', query: query };
+  }
+  var slug = /^[a-z0-9][a-z0-9._-]*$/i.test(parts[1] || '') ? parts[1] : '';
+  if (parts[0] === 'anime' && slug) return { view: 'anime', anime: slug };
+  if (parts[0] === 'ver' && slug && /^\d+$/.test(parts[2] || '')) {
+    return { view: 'episode', anime: slug, number: Number(parts[2]), auto: parts[3] === 'auto' };
+  }
+  return { view: 'home' };
+}
+
+// Servidores de un episodio, leídos del texto de la página (sus scripts no se ejecutan nunca).
+function episodeSources(html, decode) {
+  var frames = {};
+  var re = /video\[(\d+)\]\s*=\s*'([^']*)'/g;
+  var m;
+  while ((m = re.exec(html))) frames[m[1]] = m[2];
+  var players = [];
+  (html.match(/<a\b[^>]*>/g) || []).forEach(function (tag) {
+    var id = /data-id="(\d+)"/.exec(tag);
+    var lang = /\blg_(\d+)/.exec(tag);
+    if (id && lang) players.push({ lang: Number(lang[1]), html: frames[id[1]] || '' });
+  });
+  var servers = [];
+  var list = /var servers\s*=\s*(\[[\s\S]*?\]);/.exec(html);
+  try {
+    JSON.parse(list[1]).forEach(function (s) {
+      try {
+        servers.push({ lang: Number(s.lang) || 1, url: String(decode(s.remote)).trim() });
+      } catch (e) { /* entrada rara: se ignora */ }
+    });
+  } catch (e) { /* sin lista de servidores */ }
+  return pickSources(players, servers);
+}
+
 var EPISODE_URL = /^https:\/\/(?:www\.)?jkanime\.net\/([a-z0-9._-]+)\/(\d+)\/?$/i;
 
 // '.../naruto/12/' -> {anime: 'naruto', number: 12}
@@ -161,7 +201,7 @@ if (typeof module !== 'undefined') {
     resumeAt: resumeAt, positionToSave: positionToSave, parseEpisode: parseEpisode,
     nextEpisodeUrl: nextEpisodeUrl, addRecent: addRecent, cleanRecent: cleanRecent,
     desuPlayerUrl: desuPlayerUrl, streamUrl: streamUrl, isMp4upload: isMp4upload,
-    pickSources: pickSources, stripDebugger: stripDebugger, MIN_EPISODE: MIN_EPISODE
+    pickSources: pickSources, appRoute: appRoute, episodeSources: episodeSources, stripDebugger: stripDebugger, MIN_EPISODE: MIN_EPISODE
   };
 }
 
@@ -234,19 +274,6 @@ function blockPopups() {
   };
 }
 
-// Los marcos visibles de la web son anuncios (alguno tapa la pantalla y se muestra con !important, así
-// que ocultarlo no basta). Los escondidos se dejan: la web usa uno para cargar la lista de episodios.
-function removeFrames() {
-  var sweep = function () {
-    var frames = document.querySelectorAll('iframe');
-    for (var i = frames.length - 1; i >= 0; i--) {
-      if (frames[i].style.display !== 'none') frames[i].parentNode.removeChild(frames[i]);
-    }
-  };
-  new MutationObserver(sweep).observe(document, { childList: true, subtree: true });
-  sweep();
-}
-
 function enforceCsp(kind) {
   whenExists('head', function (head) {
     var meta = document.createElement('meta');
@@ -316,87 +343,31 @@ function save(key, value) {
 // Mando a distancia: mover el foco con las flechas (el navegador de la tele no lo hace solo).
 var KEY = {
   LEFT: 37, UP: 38, RIGHT: 39, DOWN: 40, ENTER: 13, BACK: 10009, ESC: 27,
-  PLAYPAUSE: 10252, PLAY: 415, PAUSE: 19, STOP: 413, FF: 417, RW: 412
+  DONE: 65376, CANCEL: 65385, PLAYPAUSE: 10252, PLAY: 415, PAUSE: 19, STOP: 413, FF: 417, RW: 412
 };
 var ARROWS = { 37: 'left', 38: 'up', 39: 'right', 40: 'down' };
-var FOCUSABLE = 'a[href], button, input:not([type=hidden]), select, textarea, [data-tv]';
 
 function isShown(el) {
   var r = el.getBoundingClientRect();
-  if (r.width < 4 || r.height < 4) return false;
-  var middle = r.left + r.width / 2; // las diapositivas apartadas asoman por un borde
-  if (middle < 0 || middle > window.innerWidth) return false;
-  // Menús y avisos cerrados siguen en la página, transparentes por un contenedor.
-  for (var box = el.parentNode; box && box !== document.body; box = box.parentNode) {
-    if (box.nodeType === 1 && window.getComputedStyle(box).opacity === '0') return false;
-  }
-  var style = window.getComputedStyle(el);
-  return style.visibility !== 'hidden' && style.opacity !== '0';
+  return r.width > 0 && r.height > 0;
 }
 
 function focusEl(el) {
   el.focus();
+  // El marco va en una clase: no depende de que la ventana tenga el foco.
+  var old = document.querySelector('.tv-on');
+  if (old) old.classList.remove('tv-on');
+  el.classList.add('tv-on');
+  var href = el.getAttribute('href');
+  if (href && !el.closest('.tv-bar')) focused[shownHash] = href; // «Inicio» no es donde se estaba
   var r = el.getBoundingClientRect();
-  if (r.top < 120 || r.bottom > window.innerHeight - 60) {
+  if (r.top < 40 || r.bottom > window.innerHeight - 40) {
     window.scrollBy(0, r.top + r.height / 2 - window.innerHeight / 2);
   }
 }
 
-// Marco sobre el elemento seleccionado.
-function drawRing() {
-  var el = document.activeElement;
-  var ring = document.getElementById('tv-ring');
-  if (!el || el === document.body || el === document.documentElement) {
-    if (ring) ring.style.display = 'none';
-    return;
-  }
-  if (!ring) {
-    if (!document.body) return;
-    ring = document.createElement('div');
-    ring.id = 'tv-ring';
-    document.body.appendChild(ring);
-  }
-  var r = el.getBoundingClientRect();
-  ring.style.cssText = 'display:block;left:' + (r.left - 6) + 'px;top:' + (r.top - 6) + 'px;width:' +
-    (r.width + 12) + 'px;height:' + (r.height + 12) + 'px';
-}
-
-function followFocus() {
-  // En el turno siguiente: durante focusout todavía no hay nuevo elemento activo.
-  var later = function () { setTimeout(drawRing, 0); };
-  document.addEventListener('focusin', later, true);
-  document.addEventListener('focusout', later, true);
-  window.addEventListener('scroll', drawRing, true);
-  window.addEventListener('resize', drawRing);
-  window.addEventListener('load', later);
-  // Las imágenes que cargan y el texto que aparece mueven lo seleccionado sin avisar.
-  setInterval(drawRing, 500);
-  later();
-}
-
-// Las tarjetas de la página, sea cual sea: ahí se quiere estar, no en los menús.
-var CONTENT = '#tv-recent a, .dir1 .card a, .anime__item a, .custom_item2 a, #episodes-content a';
-
-function focusContent() {
-  var first = Array.prototype.filter.call(document.querySelectorAll(CONTENT), isShown)[0];
-  if (first) focusEl(first);
-  return !!first;
-}
-
-// Al abrir una página se marca la primera tarjeta, para ver desde el principio dónde se está.
-function focusContentSoon() {
-  var tries = 10; // algunas listas las pinta la web más tarde
-  var timer = setInterval(function () {
-    var idle = !document.activeElement || document.activeElement === document.body;
-    if (!idle || focusContent() || !--tries) clearInterval(timer);
-  }, 500);
-}
-
 function moveFocus(dir) {
-  // El menú lateral está pegado al borde: desde él, derecha entra en el contenido.
-  var here = document.activeElement;
-  if (dir === 'right' && here && here.closest && here.closest('.mobile-bottom-nav') && focusContent()) return;
-  var all = Array.prototype.filter.call(document.querySelectorAll(FOCUSABLE), isShown);
+  var all = Array.prototype.filter.call(document.querySelectorAll('#tv-app [data-tv]'), isShown);
   var active = document.activeElement;
   if (!active || all.indexOf(active) === -1) {
     var first = document.querySelector('[data-tv-first]') || all[0];
@@ -411,18 +382,32 @@ function moveFocus(dir) {
   else if (dir === 'up' || dir === 'down') window.scrollBy(0, dir === 'up' ? -300 : 300);
 }
 
+// El teclado solo sale o se va si el campo recibe el foco otra vez.
+function openKeyboard(input) {
+  input.blur();
+  input.readOnly = false;
+  input.focus();
+}
+
+function closeKeyboard(input) {
+  input.blur();
+  input.focus();
+}
+
 function onSiteKey(e) {
   if (stageOpen()) return onStageKey(e);
   var active = document.activeElement;
-  var typing = active && active.tagName === 'INPUT';
+  // El buscador es de solo lectura hasta que se pulsa OK: si no, la tele abre el teclado al pasar por él.
+  var box = active && active.tagName === 'INPUT';
+  var typing = box && !active.readOnly;
   // Cualquier tecla detiene la cuenta atrás; Atrás no hace nada más.
   if (cancelAutoPlay) {
     cancelAutoPlay();
     if (e.keyCode === KEY.BACK) return e.preventDefault();
   }
-  if (e.keyCode === KEY.BACK) {
+  if (e.keyCode === KEY.BACK || (typing && e.keyCode === KEY.CANCEL)) {
     e.preventDefault();
-    if (typing) active.blur();
+    if (typing) closeKeyboard(active);
     else window.history.back();
     return;
   }
@@ -436,7 +421,13 @@ function onSiteKey(e) {
     return;
   }
   var dir = ARROWS[e.keyCode];
-  if (dir) {
+  if (typing && (e.keyCode === KEY.ENTER || e.keyCode === KEY.DONE)) {
+    e.preventDefault();
+    search(active.value);
+  } else if (box && !typing && e.keyCode === KEY.ENTER) {
+    e.preventDefault();
+    openKeyboard(active);
+  } else if (dir) {
     // Dentro de un campo con texto, izquierda/derecha mueven el cursor.
     if (typing && active.value && (dir === 'left' || dir === 'right')) return;
     e.preventDefault();
@@ -672,64 +663,299 @@ function onStageKey(e) {
   if (video && stage.playing) videoKey(video, e.keyCode);
 }
 
-// jkanime.net: limpiar, hacer manejable desde el sofá y ver a la máxima resolución.
+// Nuestra interfaz para jkanime.net. Vive en una página de texto del mismo sitio (robots.txt), así que
+// no se ejecuta ni un script de la web: ni anuncios ni trampas contra el depurador (ADR 0003).
+var SITE = 'https://jkanime.net/';
+var APP_PATH = '/robots.txt';
+var THUMBS = 'https://cdn.jkdesa.com/assets/images/animes/video/image/';
+var PER_PAGE = 16; // episodios por tramo, como los entrega la web
+
 var SITE_CSS = [
-  // El contorno del navegador no se ve en las tarjetas: el marco lo dibuja #tv-ring.
-  '*:focus{outline:none !important}',
-  '#tv-ring{position:fixed;display:none;pointer-events:none;border:5px solid #ffb300;border-radius:10px;box-sizing:border-box;box-shadow:0 0 0 2px #000,0 0 18px 4px rgba(255,179,0,.7);z-index:2147483645}',
-  'iframe,ins,.adsbygoogle,#jk_thread,.download,#adangle-pop-iframe-container{display:none !important}',
-  '#tv-play{display:flex;flex-wrap:wrap;justify-content:center;padding:40px 10px;background:#111;margin-bottom:16px}',
-  '#tv-play button,#tv-play a,.tv-pages button{margin:10px;padding:22px 34px;font-size:24px;color:#fff;background:#24282d;border:0;border-radius:8px;cursor:pointer}',
+  'html,body{margin:0;padding:0;background:#15171a;color:#fff;font-family:sans-serif}',
+  '#tv-app{padding:24px 56px 80px}',
+  '#tv-app h1{font-size:34px;margin:0 0 16px}',
+  '#tv-app h2{font-size:26px;margin:24px 0 12px}',
+  '#tv-app p{font-size:22px;line-height:1.4;max-width:1300px;color:#ccd}',
+  '#tv-app a,#tv-app button,#tv-app input{font-size:22px;color:#fff;background:#24282d;border:0;border-radius:10px;outline:none;text-decoration:none;cursor:pointer}',
+  '#tv-app .tv-on{box-shadow:0 0 0 5px #ffb300}',
+  '#tv-app input{width:600px;padding:16px 22px;margin:0 16px 8px 0}',
+  '.tv-bar a,.tv-bar button{display:inline-block;margin:0 16px 8px 0;padding:16px 26px}',
+  '.tv-grid{display:flex;flex-wrap:wrap}',
+  '.tv-grid a{display:block;width:420px;margin:0 22px 22px 0;padding:8px}',
+  '.tv-grid img{display:block;width:100%;height:236px;object-fit:cover;border-radius:8px;margin-bottom:8px;background:#000}',
+  '.tv-grid span{display:block;height:54px;overflow:hidden;line-height:27px}',
+  '.tv-tall a{width:250px}',
+  '.tv-tall img{height:352px}',
+  '#tv-play,.tv-pages{display:flex;flex-wrap:wrap;margin:12px 0}',
+  '#tv-play button,#tv-play a,.tv-pages button{margin:0 18px 18px 0;padding:22px 34px}',
   '#tv-play button[data-tv-first]{background:#c2410c;font-weight:bold}',
-  '.tv-pages{display:flex;flex-wrap:wrap;width:100%}',
-  '.tv-pages button{padding:14px 22px;font-size:20px}',
-  '#tv-recent{margin:20px auto;max-width:1200px;padding:0 15px}',
-  '#tv-recent h2{font-size:26px;color:#fff;background:#24282d;padding:8px 12px;border-radius:8px;display:inline-block}',
-  '#tv-recent div{display:flex;flex-wrap:wrap}',
-  '#tv-recent a{display:block;width:220px;margin:0 16px 16px 0;padding:8px;background:#24282d;border-radius:8px;color:#fff;font-size:18px}',
-  '#tv-recent img{display:block;width:100%;height:124px;object-fit:cover;border-radius:6px;margin-bottom:8px}',
-  '#tv-note{width:100%;text-align:center;font-size:26px;color:#fff;padding:10px 0}'
+  '#tv-note{width:100%;font-size:26px;padding:10px 0}'
 ].join('\n');
 
 var LANGS = { 2: 'Latino' };
 
-// `video` y `servers` son las variables globales de la página de episodio.
-function pageSources() {
-  var frames = window.video || [];
-  var anchors = document.querySelectorAll('.bg-servers a[data-id]');
-  var players = Array.prototype.map.call(anchors, function (a) {
-    var lang = /lg_(\d+)/.exec(a.className);
-    return { lang: lang ? Number(lang[1]) : 1, html: String(frames[Number(a.getAttribute('data-id'))] || '') };
+var current = null; // episodio en pantalla: {anime, number, url, title, image}
+var render = 0;     // cambia con cada pantalla: lo que llegue tarde de la anterior se descarta
+var cache = {};
+var focused = {};   // qué tarjeta estaba marcada en cada pantalla, para volver a ella
+var shownHash = '';
+
+function request(url, options) {
+  options = options || {};
+  options.credentials = 'same-origin';
+  return window.fetch(url, options).then(function (r) {
+    if (!r.ok) throw new Error(String(r.status));
+    return r.text();
   });
-  var servers = (window.servers || []).map(function (s) {
-    var url = '';
-    try {
-      url = window.atob(s.remote).trim();
-    } catch (e) { /* entrada rara: se ignora */ }
-    return { lang: Number(s.lang) || 1, url: url };
-  });
-  return pickSources(players, servers);
 }
 
-function episodeUrl() {
-  return window.location.href.split(/[?#]/)[0];
+function getPage(url) {
+  if (cache[url]) return window.Promise.resolve(cache[url]);
+  return request(url).then(function (html) {
+    cache[url] = html;
+    return html;
+  });
 }
 
-function say(panel, text) {
-  var note = document.getElementById('tv-note');
-  if (!note) {
-    note = document.createElement('div');
-    note.id = 'tv-note';
-    panel.appendChild(note);
+function parse(html) {
+  return new window.DOMParser().parseFromString(html, 'text/html');
+}
+
+function meta(doc, property) {
+  var tag = doc.querySelector('meta[property="' + property + '"]');
+  return tag ? tag.content : '';
+}
+
+function text(node) {
+  return node ? node.textContent.trim() : '';
+}
+
+function el(tag, parent, content, className) {
+  var node = document.createElement(tag);
+  if (content) node.textContent = content;
+  if (className) node.className = className;
+  if (parent) parent.appendChild(node);
+  return node;
+}
+
+function item(tag, parent, content) {
+  var node = el(tag, parent, content);
+  node.setAttribute('data-tv', ''); // OK lo pulsa nuestro código, no el navegador de la tele
+  return node;
+}
+
+function card(parent, hash, image, label) {
+  var link = item('a', parent);
+  link.href = hash;
+  if (/^https:\/\//.test(image || '')) {
+    var img = el('img', link);
+    img.alt = '';
+    img.src = image;
   }
-  note.textContent = text;
+  el('span', link, label);
+  return link;
+}
+
+function watchHash(anime, number) {
+  return '#/ver/' + anime + '/' + number;
+}
+
+// Marca la tarjeta en la que se estaba o, si no, la primera.
+// `leaveBar`: la lista acaba de llegar y el marco sigue en la barra de arriba solo porque no había otra cosa.
+function focusStart(app, leaveBar) {
+  var active = document.activeElement;
+  if (active && active !== app && app.contains(active) && !(leaveBar && active.closest('.tv-bar'))) return;
+  var wanted = focused[shownHash];
+  var target = wanted && app.querySelector('a[href="' + wanted + '"]');
+  target = target || app.querySelector('[data-tv-first]') || app.querySelector('.tv-grid a, #tv-play button') ||
+    app.querySelector('[data-tv]');
+  if (target) focusEl(target);
+}
+
+function searchBar(app, query) {
+  var bar = el('div', app, '', 'tv-bar');
+  if (window.location.hash.length > 2) item('a', bar, '⌂ Inicio').href = '#/';
+  var input = item('input', bar);
+  input.id = 'tv-search';
+  input.placeholder = 'Buscar anime…';
+  input.value = query || '';
+  input.readOnly = true;
+  input.onblur = function () { input.readOnly = true; };
+}
+
+function search(value) {
+  var query = value.trim();
+  if (query) window.location.hash = '#/buscar/' + encodeURIComponent(query);
+}
+
+function showRecent(app) {
+  var list = cleanRecent(load('tv-recent', [])).slice(0, 4);
+  if (!list.length) return;
+  el('h2', app, 'Seguir viendo');
+  var row = el('div', app, '', 'tv-grid');
+  row.id = 'tv-recent';
+  list.forEach(function (entry) {
+    var episode = parseEpisode(entry.url);
+    card(row, watchHash(episode.anime, episode.number), entry.image, entry.title + ' · Episodio ' + entry.number);
+  });
+}
+
+function homeView(app) {
+  searchBar(app);
+  showRecent(app);
+  el('h2', app, 'Últimos episodios');
+  return getPage(SITE).then(function (html) {
+    return function () {
+      var grid = el('div', app, '', 'tv-grid');
+      var links = parse(html).querySelectorAll('.dir1 a[href]');
+      var count = 0;
+      for (var i = 0; i < links.length && count < 24; i++) {
+        var episode = parseEpisode(links[i].getAttribute('href'));
+        if (!episode) continue;
+        var img = links[i].querySelector('img');
+        card(grid, watchHash(episode.anime, episode.number), img && img.getAttribute('src'),
+          text(links[i].querySelector('h5')) + ' · ' + episode.number);
+        count++;
+      }
+      if (!count) el('p', grid, 'No se han podido leer los episodios. Usa el buscador.');
+    };
+  });
+}
+
+function searchView(app, query) {
+  searchBar(app, query);
+  el('h2', app, 'Resultados de «' + query + '»');
+  return getPage(SITE + 'buscar/' + encodeURIComponent(query.replace(/\s+/g, '_'))).then(function (html) {
+    return function () {
+      var grid = el('div', app, '', 'tv-grid tv-tall');
+      var results = parse(html).querySelectorAll('.anime__item');
+      for (var i = 0; i < results.length; i++) {
+        var link = results[i].querySelector('a[href]');
+        var slug = link && /jkanime\.net\/([a-z0-9._-]+)\/?$/i.exec(link.getAttribute('href'));
+        if (!slug) continue;
+        var pic = results[i].querySelector('[data-setbg]');
+        card(grid, '#/anime/' + slug[1], pic && pic.getAttribute('data-setbg'), text(results[i].querySelector('h5')));
+      }
+      if (!grid.firstChild) el('p', grid, 'Sin resultados.');
+    };
+  });
+}
+
+function loadEpisodes(anime, id, token, page) {
+  return request(SITE + 'ajax/episodes/' + id + '/' + page, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'X-Requested-With': 'XMLHttpRequest' },
+    body: '_token=' + encodeURIComponent(token)
+  }).then(JSON.parse);
+}
+
+function animeView(app, anime) {
+  searchBar(app);
+  // Sin caché: la clave de la página caduca con la sesión.
+  return request(SITE + anime + '/').then(function (html) {
+    return function () {
+      var doc = parse(html);
+      var id = /ajax\/episodes\/(\d+)/.exec(html);
+      var token = doc.querySelector('meta[name="csrf-token"]');
+      el('h1', app, text(doc.querySelector('.anime_info h3')) || anime);
+      el('p', app, text(doc.querySelector('.anime_info p.scroll')).slice(0, 320));
+      var pages = el('div', app, '', 'tv-pages');
+      var grid = el('div', app, '', 'tv-grid');
+      grid.id = 'tv-episodes';
+      if (!id || !token) return el('p', grid, 'No se ha podido leer la lista de episodios.');
+      var seen = cleanRecent(load('tv-recent', [])).filter(function (e) { return e.anime === anime; })[0];
+      var wanted = 0;
+      var first = true;
+      var show = function (page) {
+        var mine = wanted = page;
+        var screen = render;
+        return loadEpisodes(anime, id[1], token.content, page).then(function (result) {
+          if (screen !== render || mine !== wanted) return;
+          grid.textContent = '';
+          result.data.forEach(function (e) {
+            card(grid, watchHash(anime, e.number), e.image ? THUMBS + e.image : '', 'Episodio ' + e.number);
+          });
+          if (!pages.firstChild && result.total > PER_PAGE) {
+            var add = function (n) {
+              var last = Math.min(n * PER_PAGE, result.total);
+              item('button', pages, ((n - 1) * PER_PAGE + 1) + ' - ' + last).onclick = function () { show(n); };
+            };
+            for (var n = 1; n <= Math.ceil(result.total / PER_PAGE); n++) add(n);
+          }
+          focusStart(app, first);
+          first = false;
+        }).catch(function () {
+          if (screen === render) grid.textContent = 'No se ha podido cargar. Vuelve atrás y entra otra vez.';
+        });
+      };
+      show(seen ? Math.ceil(seen.number / PER_PAGE) : 1);
+    };
+  });
+}
+
+function episodeView(app, route) {
+  var url = SITE + route.anime + '/' + route.number + '/';
+  searchBar(app);
+  return getPage(url).then(function (html) {
+    return function () {
+      var doc = parse(html);
+      current = {
+        anime: route.anime, number: route.number, url: url, image: meta(doc, 'og:image'),
+        title: meta(doc, 'og:title').replace(/\s+\d+\s+Sub Español.*$/i, '') || route.anime
+      };
+      nextPromise = null;
+      el('h1', app, current.title + ' · Episodio ' + current.number);
+      var sources = episodeSources(html, function (value) { return window.atob(value); });
+      var panel = buildPlayPanel(app, sources);
+      var list = item('a', panel, '☰ Todos los episodios');
+      list.href = '#/anime/' + current.anime;
+      if (!sources.length) say(panel, 'Este episodio no tiene ningún servidor que funcione aquí.');
+      else if (route.auto) autoPlay(panel, sources);
+    };
+  });
+}
+
+function show() {
+  var hash = window.location.hash;
+  var route = appRoute(hash);
+  var app = document.getElementById('tv-app');
+  var screen = ++render;
+  if (cancelAutoPlay) cancelAutoPlay();
+  closeStage();
+  current = null;
+  shownHash = hash.replace(/\/auto$/, '');
+  app.textContent = '';
+  window.scrollTo(0, 0);
+  var pending = el('p', null, 'Cargando…');
+  var loading = route.view === 'search' ? searchView(app, route.query)
+    : route.view === 'anime' ? animeView(app, route.anime)
+      : route.view === 'episode' ? episodeView(app, route) : homeView(app);
+  app.appendChild(pending);
+  loading.then(function (fill) {
+    if (screen !== render) return;
+    app.removeChild(pending);
+    fill();
+    focusStart(app);
+  }).catch(function () {
+    if (screen !== render) return;
+    pending.textContent = 'No se ha podido cargar. ';
+    item('button', pending, 'Reintentar').onclick = show;
+    focusStart(app);
+  });
+}
+
+function say(panel, message) {
+  var note = document.getElementById('tv-note');
+  if (!note) note = el('div', panel);
+  note.id = 'tv-note';
+  note.textContent = message;
 }
 
 function playDesu(source, panel, resume) {
   var fail = function () {
     say(panel, 'Desu no arranca. Prueba otra vez o elige MP4Upload.');
   };
-  var s = openStage({ key: window.location.pathname, resume: resume, onFail: fail, onEnded: goToNext });
+  var s = openStage({ key: '/' + current.anime + '/' + current.number + '/', resume: resume, onFail: fail, onEnded: goToNext });
   window.fetch(source.url, { credentials: 'include' })
     .then(function (response) { return response.ok ? response.text() : ''; })
     .then(function (html) {
@@ -746,24 +972,21 @@ function playDesu(source, panel, resume) {
     });
 }
 
-function addButton(panel, text, onClick) {
-  var button = document.createElement('button');
+function addButton(panel, label, onClick) {
+  var button = item('button', panel, label);
   button.type = 'button';
-  button.textContent = text;
-  button.setAttribute('data-tv', ''); // OK lo pulsa nuestro código, no el navegador de la tele
   button.addEventListener('click', function () {
     if (cancelAutoPlay) cancelAutoPlay();
     rememberEpisode();
     onClick();
   });
-  panel.appendChild(button);
   return button;
 }
 
-function buildPlayPanel(box, sources) {
-  var panel = document.createElement('div');
+function buildPlayPanel(app, sources) {
+  var panel = el('div', app);
   panel.id = 'tv-play';
-  var resume = resumeAt(load(positionKey(window.location.pathname), 0), NaN);
+  var resume = resumeAt(load(positionKey('/' + current.anime + '/' + current.number + '/'), 0), NaN);
   var first = null;
   var chosen = null;
   sources.forEach(function (source) {
@@ -779,52 +1002,29 @@ function buildPlayPanel(box, sources) {
       chosen = addButton(panel, '⏵ Seguir desde ' + formatTime(resume), function () { playDesu(source, panel, resume); });
     }
   });
-  box.parentNode.insertBefore(panel, box);
-  chosen.setAttribute('data-tv-first', '');
-  focusEl(chosen);
+  if (chosen) chosen.setAttribute('data-tv-first', '');
+  var screen = render;
   findNext(function (url) {
-    var link = document.createElement('a');
-    link.href = url;
-    link.textContent = 'Siguiente episodio ▶▶';
-    link.setAttribute('data-tv', '');
-    panel.appendChild(link);
+    if (screen !== render) return;
+    var next = parseEpisode(url);
+    item('a', panel, 'Siguiente episodio ▶▶').href = watchHash(next.anime, next.number);
   });
   return panel;
 }
 
-// El hueco donde la web carga su reproductor (sus marcos ya los borra removeFrames).
-function hideSitePlayers(box) {
-  box.style.display = 'none';
-  var tabs = document.querySelector('.bg-servers');
-  var toggle = document.querySelector('.btnservers');
-  if (tabs) tabs.parentNode.style.display = 'none';
-  if (toggle) toggle.style.display = 'none';
-}
-
-function meta(property) {
-  var tag = document.querySelector('meta[property="' + property + '"]');
-  return tag ? tag.content : '';
-}
-
 function rememberEpisode() {
-  var url = episodeUrl();
-  var episode = parseEpisode(url);
-  if (!episode) return;
-  var title = meta('og:title').replace(/\s+\d+\s+Sub Español.*$/i, '');
   save('tv-recent', addRecent(cleanRecent(load('tv-recent', [])), {
-    anime: episode.anime, number: episode.number, url: url,
-    title: title || episode.anime, image: meta('og:image'), when: Date.now()
+    anime: current.anime, number: current.number, url: current.url,
+    title: current.title, image: current.image, when: Date.now()
   }, 12));
 }
 
 var nextPromise;
 // El siguiente puede no existir todavía (último emitido): la web responde 404.
 function findNext(callback) {
-  var url = nextEpisodeUrl(episodeUrl());
+  var url = nextEpisodeUrl(current.url);
   if (!nextPromise) {
-    nextPromise = url && window.fetch
-      ? window.fetch(url).then(function (r) { return r.ok ? url : ''; }).catch(function () { return ''; })
-      : window.Promise.resolve('');
+    nextPromise = getPage(url).then(function () { return url; }).catch(function () { return ''; });
   }
   nextPromise.then(function (found) { if (found) callback(found); });
 }
@@ -833,13 +1033,16 @@ var cancelAutoPlay;
 // Al acabar: cuenta atrás en la misma página y se abre el siguiente, que arranca solo.
 function goToNext() {
   var panel = document.getElementById('tv-play');
+  var screen = render;
   findNext(function (url) {
+    if (screen !== render) return;
+    var next = parseEpisode(url);
     var left = 8;
     var tick = function () {
       say(panel, 'Siguiente episodio en ' + left + ' s · cualquier tecla: cancelar');
       if (left-- <= 0) {
         cancelAutoPlay();
-        window.location.replace(url + '#tv-auto');
+        window.location.replace(watchHash(next.anime, next.number) + '/auto');
       }
     };
     var timer = setInterval(tick, 1000);
@@ -853,86 +1056,28 @@ function goToNext() {
 }
 
 function autoPlay(panel, sources) {
-  if (window.location.hash !== '#tv-auto') return;
-  // Sin la marca, volver atrás a esta página no vuelve a arrancar el vídeo.
-  window.history.replaceState(null, '', window.location.pathname);
+  // Sin la marca, volver atrás a esta pantalla no arranca otra vez el vídeo.
+  window.history.replaceState(null, '', watchHash(current.anime, current.number));
   if (sources[0].type !== 'desu') return;
   rememberEpisode();
   playDesu(sources[0], panel, 0);
 }
 
-function showRecent() {
-  var list = cleanRecent(load('tv-recent', []));
-  var header = document.querySelector('header');
-  if (!list.length || !header || document.getElementById('tv-recent')) return;
-  var section = document.createElement('section');
-  section.id = 'tv-recent';
-  var heading = document.createElement('h2');
-  heading.textContent = 'Seguir viendo';
-  var row = document.createElement('div');
-  list.slice(0, 5).forEach(function (entry) {
-    var link = document.createElement('a');
-    link.href = entry.url;
-    if (/^https:\/\//.test(entry.image || '')) {
-      var image = document.createElement('img');
-      image.src = entry.image;
-      image.alt = '';
-      link.appendChild(image);
-    }
-    link.appendChild(document.createTextNode(entry.title + ' · Episodio ' + entry.number));
-    row.appendChild(link);
-  });
-  section.appendChild(heading);
-  section.appendChild(row);
-  // Dentro del contenido, que ya deja sitio a la cabecera fija y al menú lateral.
-  var content = document.querySelector('.page-content');
-  if (content) content.insertBefore(section, content.firstChild);
-  else header.parentNode.insertBefore(section, header.nextSibling);
-  if (row.firstChild) row.firstChild.setAttribute('data-tv-first', '');
-}
-
-// El desplegable de tramos de episodios no se puede manejar con el mando: se ponen botones.
-function episodePages() {
-  var select = document.querySelector('select.anime__pagination');
-  if (!select) return;
-  var row;
-  var build = function () {
-    if (select.options.length < 2 || row) return;
-    row = document.createElement('div');
-    row.className = 'tv-pages';
-    Array.prototype.forEach.call(select.options, function (option) {
-      var button = document.createElement('button');
-      button.type = 'button';
-      button.textContent = option.textContent.trim();
-      button.setAttribute('data-tv', '');
-      button.addEventListener('click', function () {
-        select.value = option.value;
-        if (window.jQuery) window.jQuery(select).trigger('change');
-      });
-      row.appendChild(button);
-    });
-    select.parentNode.insertBefore(row, select);
-    select.style.display = 'none';
-    var fancy = select.parentNode.querySelector('.nice-select');
-    if (fancy) fancy.style.display = 'none';
-  };
-  new MutationObserver(build).observe(select, { childList: true });
-  build();
-}
 
 function startSite() {
+  // Cualquier otra página de la web ejecutaría sus anuncios: se corta y se va a la nuestra.
+  if (window.location.pathname !== APP_PATH) {
+    window.stop();
+    window.location.replace(APP_PATH);
+    return;
+  }
   addStyle(SITE_CSS + '\n' + STAGE_CSS);
   document.addEventListener('keydown', onSiteKey, true);
-  followFocus();
   var ready = function () {
-    if (window.location.pathname === '/') showRecent();
-    episodePages();
-    var box = document.getElementById('video_box');
-    if (!box || !parseEpisode(episodeUrl())) return focusContentSoon();
-    var sources = pageSources();
-    if (!sources.length) return; // sin nada nuestro que ofrecer: se deja la página como está
-    hideSitePlayers(box);
-    autoPlay(buildPlayPanel(box, sources), sources);
+    document.body.textContent = '';
+    el('div', document.body).id = 'tv-app';
+    window.addEventListener('hashchange', show);
+    show();
   };
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', ready);
   else ready();
@@ -949,7 +1094,6 @@ function startSite() {
   enforceCsp(kind);
   if (kind === 'site') {
     if (window !== window.top) return;
-    removeFrames();
     startSite();
   } else {
     defuseDebuggerTraps();
