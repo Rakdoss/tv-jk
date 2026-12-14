@@ -551,13 +551,41 @@ function startPlayerPage() {
 }
 
 // El vídeo de Desu a pantalla completa, encima de la ficha del episodio (ADR 0001).
+// Se reproduce con hls.js, como en la web de Desu: el reproductor HLS de la tele no lo arrancaba (ADR 0004).
+// Versión fija y con huella: si cdnjs sirviera otra cosa, no se ejecuta.
+var HLS_URL = 'https://cdnjs.cloudflare.com/ajax/libs/hls.js/1.5.20/hls.light.min.js';
+var HLS_SRI = 'sha384-GMRZjjumhWPywgLYrubnh5qVhHY0BpD+pxIL57uwAenrOEYDLZ/z+8s/rFIjS+yO';
+// La tele tiene poca memoria: se guarda poco vídeo por delante y por detrás.
+var HLS_CONFIG = { maxBufferLength: 30, maxMaxBufferLength: 60, backBufferLength: 30, maxBufferSize: 40 * 1000 * 1000 };
 var STAGE_CSS = [
   '#tv-stage{position:fixed;top:0;left:0;width:100vw;height:100vh;background:#000;z-index:2147483646}',
   '#tv-stage video{width:100%;height:100%;object-fit:contain;background:#000}',
   HUD_CSS
 ].join('\n');
 
-var stage = null; // {root, url, key, onEnded, onFail, resume, watchdog, saver, retried, playing}
+var stage = null; // {root, url, key, onEnded, onFail, resume, watchdog, saver, retried, playing, video, hls, why, recoveries, lastError}
+
+var hlsLoading;
+// Siempre se resuelve: sin hls.js queda el reproductor del navegador.
+function loadHls() {
+  if (window.Hls) return window.Promise.resolve();
+  if (!hlsLoading) {
+    hlsLoading = new window.Promise(function (done) {
+      var script = document.createElement('script');
+      script.src = HLS_URL;
+      script.integrity = HLS_SRI;
+      script.crossOrigin = 'anonymous';
+      script.onload = done;
+      script.onerror = function () {
+        hlsLoading = null; // la próxima vez se intenta de nuevo
+        script.remove();
+        done();
+      };
+      document.head.appendChild(script);
+    });
+  }
+  return hlsLoading;
+}
 
 function stageOpen() {
   return !!stage;
@@ -566,10 +594,13 @@ function stageOpen() {
 function newVideo() {
   var s = stage;
   var video = document.createElement('video');
+  // El segundo intento es un hls.js nuevo: el reproductor de la tele solo queda para cuando no hay hls.js.
+  var useHls = !!window.Hls && window.Hls.isSupported();
+  s.video = video;
   video.autoplay = true;
   // Los trozos vienen de otros dominios: Chromium actual solo los une pidiéndolos con CORS (el CDN
   // lo admite). El segundo intento va sin él, por si el reproductor de la tele no lo quiere así.
-  if (!s.retried) video.crossOrigin = 'anonymous';
+  if (!useHls && !s.retried) video.crossOrigin = 'anonymous';
   // Nada de saltar ni reproducir antes de tener datos: la tele se queda en negro.
   video.addEventListener('loadedmetadata', function () { if (stage === s) playVideo(video); });
   video.addEventListener('playing', function () {
@@ -578,7 +609,7 @@ function newVideo() {
     clearTimeout(s.watchdog);
     showHud(video.videoHeight + 'p · ' + (s.resume ? 'Sigues en ' + formatTime(s.resume) + ' · ' : '') + HELP);
     // Solo si se eligió "Seguir desde".
-    if (s.resume) video.currentTime = s.resume;
+    if (s.resume && !useHls) video.currentTime = s.resume; // hls.js ya empieza ahí
     s.saver = rememberPosition(video, s.key);
   });
   video.addEventListener('ended', function () {
@@ -587,27 +618,80 @@ function newVideo() {
     closeStage();
     s.onEnded();
   });
-  video.addEventListener('error', function () { if (stage === s && !s.playing) retryStage(); });
-  video.src = s.url;
+  video.addEventListener('error', function () {
+    if (stage !== s || s.video !== video) return;
+    addReason(s, (useHls ? 'hls' : 'tele') + ': error ' + (video.error ? video.error.code : '?'));
+    // hls.js no escucha este error: sin recuperarlo, la imagen se quedaría congelada.
+    if (s.playing) recoverStage(s, false);
+    else retryStage();
+  });
+  if (useHls) attachHls(s, video);
+  else video.src = s.url;
   return video;
+}
+
+function addReason(s, reason) {
+  if (s.why.indexOf(reason) === -1) s.why.push(reason);
+}
+
+function attachHls(s, video) {
+  var Hls = window.Hls;
+  var config = { startPosition: s.resume || -1 };
+  Object.keys(HLS_CONFIG).forEach(function (key) { config[key] = HLS_CONFIG[key]; });
+  var hls = new Hls(config);
+  s.hls = hls;
+  hls.on(Hls.Events.ERROR, function (event, data) {
+    if (stage !== s || s.hls !== hls || !data.fatal) return;
+    addReason(s, 'hls: ' + data.details + (data.response && data.response.code ? ' ' + data.response.code : ''));
+    if (!s.playing) return retryStage();
+    // Ya se estaba viendo: un corte de red o un tropiezo del descodificador se recuperan solos.
+    if (data.type === Hls.ErrorTypes.NETWORK_ERROR) return recoverStage(s, true);
+    if (data.type === Hls.ErrorTypes.MEDIA_ERROR) return recoverStage(s, false);
+    failStage(s);
+  });
+  hls.loadSource(s.url);
+  hls.attachMedia(video);
+}
+
+// Hasta tres seguidos; tras medio minuto sin errores se vuelve a contar.
+function recoverStage(s, network) {
+  var now = Date.now();
+  if (now - s.lastError > 30000) s.recoveries = 0;
+  s.lastError = now;
+  if (!s.hls || ++s.recoveries > 3) return failStage(s);
+  if (network) return s.hls.startLoad();
+  if (s.recoveries > 1) s.hls.swapAudioCodec(); // lo que aconseja hls.js si el primero no basta
+  s.hls.recoverMediaError();
+}
+
+function failStage(s) {
+  var why = s.why.join(' · ');
+  closeStage();
+  s.onFail(why);
 }
 
 // Un segundo intento con un <video> nuevo; luego se avisa y se ofrece otra cosa.
 function retryStage() {
   var s = stage;
   clearTimeout(s.watchdog);
-  if (s.retried) {
-    closeStage();
-    s.onFail();
-    return;
-  }
+  if (s.retried) return failStage(s);
   s.retried = true;
-  dropVideo(s.root.querySelector('video'));
+  dropVideo(s);
   s.root.insertBefore(newVideo(), s.root.firstChild);
-  s.watchdog = setTimeout(retryStage, 20000);
+  s.watchdog = setTimeout(onStuck, 20000);
 }
 
-function dropVideo(video) {
+function onStuck() {
+  addReason(stage, 'sin vídeo en 20 s');
+  retryStage();
+}
+
+function dropVideo(s) {
+  if (s.hls) {
+    s.hls.destroy();
+    s.hls = null;
+  }
+  var video = s.root.querySelector('video');
   if (!video) return;
   video.pause();
   video.removeAttribute('src');
@@ -622,7 +706,7 @@ function openStage(options) {
   document.body.appendChild(root);
   stage = {
     root: root, key: options.key, resume: options.resume, onEnded: options.onEnded,
-    onFail: options.onFail, retried: false, playing: false
+    onFail: options.onFail, retried: false, playing: false, why: [], recoveries: 0, lastError: 0
   };
   var old = document.getElementById('tv-hud');
   if (old) old.parentNode.removeChild(old);
@@ -631,8 +715,8 @@ function openStage(options) {
   // Si la dirección del vídeo no llega nunca, no dejar la pantalla en negro.
   var s = stage;
   s.watchdog = setTimeout(function () {
-    closeStage();
-    s.onFail();
+    addReason(s, 'Desu o hls.js no responden');
+    failStage(s);
   }, 20000);
   return stage;
 }
@@ -642,7 +726,7 @@ function startStage(s, url) {
   clearTimeout(s.watchdog);
   s.url = url;
   s.root.insertBefore(newVideo(), s.root.firstChild);
-  s.watchdog = setTimeout(retryStage, 20000);
+  s.watchdog = setTimeout(onStuck, 20000);
 }
 
 function closeStage() {
@@ -651,7 +735,7 @@ function closeStage() {
   stage = null;
   clearTimeout(s.watchdog);
   clearInterval(s.saver);
-  dropVideo(s.root.querySelector('video'));
+  dropVideo(s);
   document.body.removeChild(s.root);
 }
 
@@ -952,23 +1036,26 @@ function say(panel, message) {
 }
 
 function playDesu(source, panel, resume) {
-  var fail = function () {
-    say(panel, 'Desu no arranca. Prueba otra vez o elige MP4Upload.');
+  // El motivo va en pantalla: en la tele no hay otra forma de saberlo (basta una foto).
+  var fail = function (why) {
+    say(panel, 'Desu no arranca (' + why + '). Prueba otra vez o elige MP4Upload.');
   };
   var s = openStage({ key: '/' + current.anime + '/' + current.number + '/', resume: resume, onFail: fail, onEnded: goToNext });
-  window.fetch(source.url, { credentials: 'include' })
-    .then(function (response) { return response.ok ? response.text() : ''; })
-    .then(function (html) {
-      var url = streamUrl(html);
-      if (url) return startStage(s, url);
-      if (stage !== s) return;
-      closeStage();
-      fail();
+  var page = window.fetch(source.url, { credentials: 'include' }).then(function (response) {
+    if (!response.ok) throw new Error('página de Desu: error ' + response.status);
+    return response.text();
+  });
+  window.Promise.all([page, loadHls()])
+    .then(function (results) {
+      var url = streamUrl(results[0]);
+      if (!url) throw new Error('página de Desu sin vídeo');
+      if (!window.Hls) addReason(s, 'hls.js no carga');
+      startStage(s, url);
     })
-    .catch(function () {
+    .catch(function (error) {
       if (stage !== s) return;
-      closeStage();
-      fail();
+      addReason(s, error.message);
+      failStage(s);
     });
 }
 
